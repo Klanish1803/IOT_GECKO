@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Leopard Gecko Smart Enclosure - IoT Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+
+  <header class="topbar">
+    <div>
+      <h1>Gecko Smart Enclosure</h1>
+      <p class="subtitle">Topik: <code>gecko/kandang01/telemetry</code> | Broker: <code>fa43a130.aka.eu-central-1.emqxsl.com</code></p>
+    </div>
+    <div class="status-group">
+      <span id="enclosureBadge" class="badge badge-neutral">Status: Menunggu Data</span>
+      <span id="connStatus" class="badge badge-warning">EMQX: Menghubungkan...</span>
+      <button type="button" id="btnReconnect" class="btn">Reconnect</button>
+    </div>
+  </header>
+
+  <main class="grid-cards">
+    <div class="card" id="cardBask">
+      <div class="card-header"><span>Suhu Basking (DS18B20)</span><span class="tag">Zona Hangat</span></div>
+      <div class="metric-value" id="valBask">--.- °C</div>
+      <div class="metric-target">Setpoint: 32.0 – 34.0 °C (Maks 36 °C)</div>
+      <div class="metric-note" id="noteBask">Menunggu pembacaan...</div>
+    </div>
+
+    <div class="card" id="cardAmb">
+      <div class="card-header"><span>Suhu Udara Ambien (DHT22)</span><span class="tag">Ruang Utama</span></div>
+      <div class="metric-value" id="valAmb">--.- °C</div>
+      <div class="metric-target">Setpoint: 23.0 – 31.0 °C</div>
+      <div class="metric-note" id="noteAmb">Menunggu pembacaan...</div>
+    </div>
+
+    <div class="card" id="cardRh">
+      <div class="card-header"><span>Kelembapan Relatif (DHT22)</span><span class="tag">Ruang Utama</span></div>
+      <div class="metric-value" id="valRh">--.- %</div>
+      <div class="metric-target">Setpoint: 30% – 40% RH</div>
+      <div class="metric-note" id="noteRh">Menunggu pembacaan...</div>
+    </div>
+
+    <div class="card" id="cardMoist">
+      <div class="card-header"><span>Kelembapan Substrat (Soil)</span><span class="tag">Humid Hide</span></div>
+      <div class="metric-value" id="valMoist">-- %</div>
+      <div class="metric-target">Setpoint: 70% – 80% (Min 60%)</div>
+      <div class="metric-note" id="noteMoist">Menunggu pembacaan...</div>
+    </div>
+  </main>
+
+  <section class="chart-grid">
+    <div class="panel chart-container">
+      <h3>Suhu Basking</h3>
+      <div class="canvas-wrapper"><canvas id="baskChart"></canvas></div>
+      <div class="chart-timestamp" id="baskTimestamp">Menunggu data...</div>
+    </div>
+    <div class="panel chart-container">
+      <h3>Suhu Ruangan</h3>
+      <div class="canvas-wrapper"><canvas id="ambChart"></canvas></div>
+      <div class="chart-timestamp" id="ambTimestamp">Menunggu data...</div>
+    </div>
+    <div class="panel chart-container">
+      <h3>Humidity</h3>
+      <div class="canvas-wrapper"><canvas id="humidityChart"></canvas></div>
+      <div class="chart-timestamp" id="humidityTimestamp">Menunggu data...</div>
+    </div>
+  </section>
+
+  <section class="fan-row">
+    <div class="panel fan-panel">
+      <div class="fan-head">
+        <h3>Kontrol Kipas</h3>
+        <span id="fanModeBadge" class="badge badge-connected">Mode: Otomatis</span>
+      </div>
+
+      <div class="fan-state">
+        <svg id="fanIcon" class="fan-icon" viewBox="0 0 48 48" fill="#111" aria-hidden="true">
+          <circle cx="24" cy="24" r="4"/>
+          <path d="M24 20c-1-8-1-14 4-16 5 2 5 9 0 16z"/>
+          <path d="M28 24c8-1 14-1 16 4-2 5-9 5-16 0z"/>
+          <path d="M24 28c1 8 1 14-4 16-5-2-5-9 0-16z"/>
+          <path d="M20 24c-8 1-14 1-16-4 2-5 9-5 16 0z"/>
+        </svg>
+        <div style="flex:1">
+          <strong id="fanStatus">OFF</strong>
+          <span id="fanDetail">Relay OFF · Menunggu data</span>
+        </div>
+      </div>
+
+      <div class="segmented">
+        <button type="button" id="btnModeAuto" class="btn active">Otomatis</button>
+        <button type="button" id="btnModeManual" class="btn">Manual</button>
+      </div>
+
+      <div class="manual-box disabled" id="manualBox">
+        <div class="segmented">
+          <button type="button" id="btnFanOn" class="btn">Kipas ON</button>
+          <button type="button" id="btnFanOff" class="btn active">Kipas OFF</button>
+        </div>
+      </div>
+
+      <label class="field">Periode (untuk aturan suhu)
+        <select id="periodSelect">
+          <option value="auto">Otomatis (Siang 06:00–18:00)</option>
+          <option value="day">Paksa Siang</option>
+          <option value="night">Paksa Malam</option>
+        </select>
+      </label>
+
+      <ul class="rules" id="rulesList">
+        <li id="ruleDay"><span>Siang: soil &gt; 34.0 °C atau air &gt; 31.0 °C<br>OFF di 32.5 / 29.5 °C</span><b>Relay ON</b></li>
+        <li id="ruleNight"><span>Malam: air &gt; 24.0 °C<br>OFF di 22.5 °C</span><b>Relay ON</b></li>
+        <li id="ruleHum"><span>Kelembapan &gt; 50.0 % (air &gt; 21 °C)<br>OFF di 42.0 %</span><b>Relay ON</b></li>
+      </ul>
+    </div>
+  </section>
+
+  <script>
+    const MQTT_CONFIG = {
+      brokerUrl: 'wss://fa43a130.aka.eu-central-1.emqxsl.com:8084/mqtt',
+      username: 'esp32_gecko',
+      password: 'esp_123',
+      topic: 'gecko/kandang01/telemetry',
+      fanTopic: 'gecko/kandang01/fan'   // topik perintah kipas (ESP32 harus subscribe)
+    };
+
+    let client = null;
+    const $ = (id) => document.getElementById(id);
+    const connStatus = $('connStatus');
+    const enclosureBadge = $('enclosureBadge');
+
+    // ---------- Chart ----------
+    const telemetryCharts = [];
+    if (typeof Chart !== 'undefined') {
+      const chartConfig = (label, color, min, max) => ({
+        type: 'line',
+        data: { labels: [], datasets: [{ label, data: [], borderColor: color, backgroundColor: color, tension: 0.3, fill: false }] },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#111', font: { weight: '600' } } } },
+          scales: {
+            x: { display: false, grid: { display: false } },
+            y: { min, max, ticks: { color: '#333' }, grid: { color: '#eee' } }
+          }
+        }
+      });
+      telemetryCharts.push(
+        new Chart($('baskChart').getContext('2d'), chartConfig('Suhu Basking (°C)', '#111111', 15, 45)),
+        new Chart($('ambChart').getContext('2d'), chartConfig('Suhu Ruangan (°C)', '#d9a900', 15, 45)),
+        new Chart($('humidityChart').getContext('2d'), chartConfig('Humidity (%)', '#111111', 0, 100))
+      );
+    }
+
+    // ---------- MQTT ----------
+    function connectEMQX() {
+      if (typeof mqtt === 'undefined') {
+        connStatus.textContent = 'Error: Library MQTT gagal dimuat';
+        connStatus.className = 'badge badge-disconnected';
+        return;
+      }
+      if (client) client.end(true);
+
+      connStatus.textContent = 'EMQX: Menghubungkan...';
+      connStatus.className = 'badge badge-warning';
+
+      client = mqtt.connect(MQTT_CONFIG.brokerUrl, {
+        clientId: 'GeckoWebDash-' + Math.random().toString(16).substring(2, 8),
+        username: MQTT_CONFIG.username,
+        password: MQTT_CONFIG.password,
+        clean: true,
+        reconnectPeriod: 4000
+      });
+
+      client.on('connect', () => {
+        connStatus.textContent = 'EMQX: Terhubung';
+        connStatus.className = 'badge badge-connected';
+        client.subscribe(MQTT_CONFIG.topic, { qos: 0 });
+        lastSent = '';
+        publishFan();
+      });
+      client.on('message', (t, message) => {
+        try { updateDashboardUI(JSON.parse(message.toString())); }
+        catch (e) { console.error('JSON tidak valid:', message.toString()); }
+      });
+      client.on('error', (err) => {
+        console.error('MQTT Error:', err);
+        connStatus.textContent = 'EMQX: Error Koneksi';
+        connStatus.className = 'badge badge-disconnected';
+      });
+      client.on('close', () => {
+        connStatus.textContent = 'EMQX: Terputus';
+        connStatus.className = 'badge badge-disconnected';
+      });
+    }
+    window.addEventListener('DOMContentLoaded', connectEMQX);
+    $('btnReconnect').addEventListener('click', connectEMQX);
+
+    // ---------- Kontrol kipas ----------
+    const fan = {
+      mode: 'auto',        // 'auto' | 'manual'
+      on: false,
+      manualOn: false,
+      rules: { day: false, night: false, hum: false }, // status histeresis
+      reason: 'Menunggu data'
+    };
+    let lastData = null;
+    let lastSent = '';
+    const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+    const isNum = (v) => v !== null && v !== undefined && !isNaN(Number(v));
+
+    function isDaytime() {
+      const p = $('periodSelect').value;
+      if (p === 'day') return true;
+      if (p === 'night') return false;
+      const h = new Date().getHours();
+      return h >= 6 && h < 18;
+    }
+
+    function computeAuto(d) {
+      const soil = isNum(d.soil_temp) ? Number(d.soil_temp) : null;
+      const air = isNum(d.air_temp) ? Number(d.air_temp) : null;
+      const hum = isNum(d.air_hum) ? Number(d.air_hum) : null;
+      const day = isDaytime();
+      const r = fan.rules;
+
+
+      // Aturan 1: siang (ON > 34.0 / 31.0, OFF <= 32.5 / 29.5)
+      if (day) {
+        if (soil > 34.0 || air > 31.0) r.day = true;
+        else if ((soil === null || soil <= 32.5) && (air === null || air <= 29.5)) r.day = false;
+      } else r.day = false;
+
+      // Aturan 2: malam (ON > 24.0, OFF <= 22.5)
+      if (!day) {
+        if (air > 24.0) r.night = true;
+        else if (air === null || air <= 22.5) r.night = false;
+      } else r.night = false;
+
+      // Aturan 3: kelembapan, kapan saja selama air_temp > 21 (ON > 50, OFF <= 42)
+      if (hum !== null && air !== null && air > 21.0) {
+        if (hum > 50.0) r.hum = true;
+        else if (hum <= 42.0) r.hum = false;
+      } else if (hum === null || air === null || air <= 21.0) r.hum = false;
+
+      const reasons = [];
+      if (r.day) reasons.push('suhu siang');
+      if (r.night) reasons.push('suhu malam');
+      if (r.hum) reasons.push('kelembapan');
+      fan.on = r.day || r.night || r.hum;
+      fan.reason = fan.on ? 'Relay ON · Pemicu: ' + reasons.join(' + ') : 'Relay OFF · Kondisi normal';
+    }
+
+    function renderFan() {
+      const on = fan.mode === 'manual' ? fan.manualOn : fan.on;
+      $('fanStatus').textContent = on ? 'ON' : 'OFF';
+      $('fanDetail').textContent = fan.mode === 'manual' ? `Relay ${on ? 'ON' : 'OFF'} · Kontrol manual` : fan.reason;
+      $('fanIcon').classList.toggle('spin', on);
+      $('fanModeBadge').textContent = 'Mode: ' + (fan.mode === 'auto' ? 'Otomatis' : 'Manual');
+      $('btnModeAuto').classList.toggle('active', fan.mode === 'auto');
+      $('btnModeManual').classList.toggle('active', fan.mode === 'manual');
+      $('manualBox').classList.toggle('disabled', fan.mode !== 'manual');
+      $('btnFanOn').classList.toggle('active', fan.manualOn);
+      $('btnFanOff').classList.toggle('active', !fan.manualOn);
+      $('ruleDay').classList.toggle('on', fan.mode === 'auto' && fan.rules.day);
+      $('ruleNight').classList.toggle('on', fan.mode === 'auto' && fan.rules.night);
+      $('ruleHum').classList.toggle('on', fan.mode === 'auto' && fan.rules.hum);
+      return { on };
+    }
+
+    function publishFan() {
+      const { on } = renderFan();
+      const msg = JSON.stringify({ mode: fan.mode, fan: on ? 'ON' : 'OFF' });
+      if (msg === lastSent) return;
+      if (client && client.connected) {
+        client.publish(MQTT_CONFIG.fanTopic, msg, { qos: 1, retain: true });
+        lastSent = msg;
+      }
+    }
+
+    function refreshFan() {
+      if (fan.mode === 'auto' && lastData) computeAuto(lastData);
+      publishFan();
+    }
+
+    $('btnModeAuto').addEventListener('click', () => { fan.mode = 'auto'; refreshFan(); });
+    $('btnModeManual').addEventListener('click', () => { fan.mode = 'manual'; refreshFan(); });
+    $('btnFanOn').addEventListener('click', () => { fan.manualOn = true; refreshFan(); });
+    $('btnFanOff').addEventListener('click', () => { fan.manualOn = false; refreshFan(); });
+    $('periodSelect').addEventListener('change', () => { fan.rules = { day: false, night: false, hum: fan.rules.hum }; refreshFan(); });
+    setInterval(refreshFan, 60000); // pergantian siang/malam
+    renderFan();
+
+    // ---------- Update dashboard ----------
+    function setCard(cardId, noteId, valId, value, text, alert, note, nullNote) {
+      const card = $(cardId);
+      if (isNum(value)) {
+        $(valId).textContent = text;
+        card.classList.toggle('card-alert', alert);
+        $(noteId).textContent = note;
+      } else {
+        $(valId).textContent = 'Sensor N/A';
+        card.classList.remove('card-alert');
+        $(noteId).textContent = nullNote;
+      }
+    }
+
+    function updateDashboardUI(data) {
+      const now = new Date().toLocaleTimeString('id-ID');
+      lastData = data;
+
+      const tB = Number(data.soil_temp), tA = Number(data.air_temp), rh = Number(data.air_hum), sm = Number(data.soil_moisture);
+
+      setCard('cardBask', 'noteBask', 'valBask', data.soil_temp, `${tB.toFixed(1)} °C`, tB > 36 || tB < 30,
+        tB > 36 ? 'BAHAYA: Overheat (> 36°C)!' : (tB < 30 ? 'PERINGATAN: Terlalu dingin' : 'Optimal'), 'DS18B20 tidak terbaca (null)');
+      setCard('cardAmb', 'noteAmb', 'valAmb', data.air_temp, `${tA.toFixed(1)} °C`, tA > 33 || tA < 21,
+        (tA > 33 || tA < 21) ? 'PERINGATAN: Di luar batas' : 'Optimal', 'DHT22 tidak terbaca (null)');
+      setCard('cardRh', 'noteRh', 'valRh', data.air_hum, `${rh.toFixed(1)} %`, rh > 55 || rh < 25,
+        rh > 55 ? 'Terlalu lembap (> 55%)' : (rh < 25 ? 'Terlalu kering (< 25%)' : 'Optimal'), 'DHT22 tidak terbaca (null)');
+      setCard('cardMoist', 'noteMoist', 'valMoist', data.soil_moisture, `${sm} %`, sm < 60,
+        sm < 60 ? 'PERINGATAN: Humid hide kering!' : 'Optimal untuk shedding', 'Soil sensor tidak terbaca');
+
+      const hasAlert = document.querySelectorAll('.card-alert').length > 0;
+      enclosureBadge.textContent = hasAlert ? 'Status: PERLU PERHATIAN' : 'Status: KANDANG OPTIMAL';
+      enclosureBadge.className = hasAlert ? 'badge badge-disconnected' : 'badge badge-connected';
+
+      telemetryCharts.forEach((chart, index) => {
+        if (chart.data.labels.length >= 20) {
+          chart.data.labels.shift();
+          chart.data.datasets[0].data.shift();
+        }
+        chart.data.labels.push(now);
+        chart.data.datasets[0].data.push([data.soil_temp ?? null, data.air_temp ?? null, data.air_hum ?? null][index]);
+        chart.update();
+      });
+      ['baskTimestamp', 'ambTimestamp', 'humidityTimestamp'].forEach(id => {
+        $(id).textContent = `Pembaruan terakhir: ${now}`;
+      });
+
+      refreshFan();
+    }
+  </script>
+</body>
+</html>
