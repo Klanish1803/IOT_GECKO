@@ -8,9 +8,15 @@
     - Manual   : lewat tombol fisik (GPIO 14) atau perintah MQTT dari dashboard web
     - Tombol   : tekan berulang -> Manual ON -> Manual OFF -> Otomatis
     - Relay    : pin kontrol GPIO 15 (sesuaikan level aktif dengan modul relay)
+
+  Penyimpanan database (Firebase Realtime Database, via REST API / HTTPS):
+    - /telemetry/<key-otomatis> : satu record per pengiriman (sensor + status kipas)
+    - Sesuai rules: hanya boleh MENAMBAH data baru (POST), tidak boleh menimpa.
+  Tidak perlu library tambahan (memakai HTTPClient bawaan ESP32).
 */
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <PubSubClient.h>
 #include <DHT.h>
 #include <OneWire.h>
@@ -38,6 +44,12 @@ const char* MQTT_TOPIC      = "gecko/kandang01/telemetry";
 const char* FAN_CMD_TOPIC   = "gecko/kandang01/fan";         // perintah dari dashboard web
 const char* FAN_STATUS_TOPIC = "gecko/kandang01/fan/status"; // status kipas dari ESP32
 
+// ===== KONFIGURASI FIREBASE REALTIME DATABASE =====
+const char* FB_URL  = "https://iot-ttg-gecko5a-default-rtdb.firebaseio.com";
+const char* FB_PATH = "/telemetry";   // node di database (sesuai Rules)
+const char* FB_AUTH = "";             // opsional: Database Secret / ID token jika rules tidak publik
+const unsigned long FB_INTERVAL = 9000;   // ~tiap 10 detik (dicek tiap siklus sensor 5 dtk)
+
 // Kalibrasi soil moisture
 const int SOIL_DRY = 3000;
 const int SOIL_WET = 1300;
@@ -45,6 +57,7 @@ const unsigned long SENSOR_INTERVAL = 5000;
 
 // ===== OBJEK =====
 WiFiClientSecure net;
+WiFiClientSecure fbNet;   // koneksi terpisah untuk Firebase (HTTPS)
 PubSubClient mqtt(net);
 DHT dht(DHT_PIN, DHT22);
 OneWire oneWire(DS18B20_PIN);
@@ -111,6 +124,45 @@ void readSensors() {
 
 String jsonValue(float v) {
   return isnan(v) ? String("null") : String(v, 1);
+}
+
+// ---------------------------------------------------------------
+// FIREBASE (REST API)
+// method: "PUT" = tulis/timpa, "POST" = tambah item baru dengan key otomatis
+bool fbSend(const char* method, const String& path, const String& body) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  String url = String(FB_URL) + path + ".json";
+  if (strlen(FB_AUTH) > 0) url += "?auth=" + String(FB_AUTH);
+
+  HTTPClient http;
+  http.begin(fbNet, url);
+  http.setTimeout(4000);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.sendRequest(method, body);
+  if (code < 200 || code >= 300) {
+    Serial.printf("Firebase %s %s gagal, HTTP %d (%s)\n", method, path.c_str(), code,
+                  code < 0 ? http.errorToString(code).c_str() : http.getString().c_str());
+  }
+  http.end();
+  return code >= 200 && code < 300;
+}
+
+// ts = timestamp server Firebase (milidetik sejak epoch), tidak bergantung pada NTP ESP32
+String sensorJson() {
+  return "{\"air_temp\":" + jsonValue(airT) +
+         ",\"air_hum\":" + jsonValue(airH) +
+         ",\"soil_temp\":" + jsonValue(soilT) +
+         ",\"soil_moisture\":" + String((int)soilM) +
+         ",\"fan\":\"" + (fanOnNow ? "ON" : "OFF") + "\"" +
+         ",\"mode\":\"" + (autoMode ? "auto" : "manual") + "\"" +
+         ",\"ts\":{\".sv\":\"timestamp\"}}";
+}
+
+// Rules hanya mengizinkan data baru -> pakai POST (key unik otomatis)
+void firebaseSaveSensors() {
+  bool ok = fbSend("POST", String(FB_PATH), sensorJson());
+  Serial.println(ok ? "Firebase: data tersimpan" : "Firebase: GAGAL simpan");
 }
 
 void publishData() {
@@ -404,6 +456,7 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");  // WIB (GMT+7)
   net.setInsecure();
+  fbNet.setInsecure();   // sertifikat tidak diverifikasi (sama seperti koneksi EMQX)
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(onMessage);
 }
@@ -412,6 +465,8 @@ void loop() {
   static uint32_t lastFrame = 0;
   static uint32_t lastSensorRead = 0;
   static uint32_t lastFanCheck = 0;
+  static uint32_t lastFbHistory = 0;
+  static bool firstFb = true;
 
   maintainConnection();
   mqtt.loop();
@@ -424,6 +479,13 @@ void loop() {
     readSensors();
     if (mqtt.connected()) publishData();
     updateFan();
+
+    // Simpan ke Firebase tiap FB_INTERVAL
+    if (WiFi.status() == WL_CONNECTED && (firstFb || now - lastFbHistory >= FB_INTERVAL)) {
+      firebaseSaveSensors();
+      lastFbHistory = now;
+      firstFb = false;
+    }
   }
   if (now - lastFanCheck >= 500) {
     lastFanCheck = now;
